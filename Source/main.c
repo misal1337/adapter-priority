@@ -60,12 +60,13 @@ static int dp(double dip) { return (int)lround(dip * g_dpi / 96.0); }
 #include "chipset.c"
 #include "net.c"
 #include "isp.c"
+#include "ipset.c"                                  // an adapter's IP and DNS settings (the IP settings window: ipdlg.c)
 
 // ---------- widgets ----------
 enum { W_NONE = 0, W_PREFER, W_ALLAUTO, W_APPLY, W_THEME, W_BLUR, W_RESTORE, W_UPDATE, W_ROW0 = 8 };
 // per card: the two protocol lines (IPv4 then IPv6, each: on/off chip, metric −/+, Auto, Primary), then
 // Make primary (both protocols) and the adapter's on/off switch
-enum { R_V4, R_MINUS4, R_PLUS4, R_AUTO4, R_PRI4, R_V6, R_MINUS6, R_PLUS6, R_AUTO6, R_PRI6, R_PRIMARY, R_ONOFF, R_N };
+enum { R_V4, R_MINUS4, R_PLUS4, R_AUTO4, R_PRI4, R_V6, R_MINUS6, R_PLUS6, R_AUTO6, R_PRI6, R_PRIMARY, R_ONOFF, R_IPSET, R_N };
 #define R_STRIDE (R_V6 - R_V4)                      // R_x6 = R_x4 + R_STRIDE
 #define W_COUNT (W_ROW0 + MAX_AD * R_N)
 #define PRESS 256                                   // anim slot offset for the pressed look (ANIM_MAX is 512)
@@ -76,7 +77,7 @@ static BOOL g_active = TRUE, g_busy;
 static wchar_t g_status[400];
 static BOOL g_statusErr;
 static BOOL g_statusKeep;                           // a message (an update's) that the regular rescan mustn't replace
-static Font g_fIcon, g_fTitle, g_fGlyph, g_fTool;
+static Font g_fIcon, g_fTitle, g_fGlyph, g_fTool, g_fDlgTitle;
 #include "update.c"                                 // the update button (left out with NO_UPDATES)
 
 // The two small buttons in the top card: the theme (0 follow Windows, 1 dark, 2 light) and blurring the
@@ -231,6 +232,7 @@ static void layout(void) {
             SetRect(&g_rc[rowId(i, R_PRI4 + o)], dp(410), dp(cy - 1), dp(410 + 96), dp(cy + 27));
         }
         SetRect(&g_rc[rowId(i, R_PRIMARY)], dp(CW - 20 - 16 - 124), dp(y + 14), dp(CW - 20 - 16), dp(y + 14 + 30));
+        SetRect(&g_rc[rowId(i, R_IPSET)], dp(CW - 20 - 16 - 124), dp(y + 50), dp(CW - 20 - 16), dp(y + 50 + 30));
         // the on/off switch: left of Make primary, its On/Off label left of it (the whole area clicks)
         SetRect(&g_rc[rowId(i, R_ONOFF)], dp(CW - 20 - 16 - 124 - 16 - 40 - 48), dp(y + 19), dp(CW - 20 - 16 - 124 - 16), dp(y + 39));
     }
@@ -266,6 +268,7 @@ static BOOL enabled(int id) {
         const Adapter* a = &g_ad[i];
         if (part == R_ONOFF) return TRUE;
         if (!a->on || !a->pOn) return FALSE;                  // an adapter that is (or will be) off has nothing else to set
+        if (part == R_IPSET) return TRUE;
         BOOL anyIp = a->pBind4 || a->pBind6;
         if (part == R_V4 || part == R_V6) return TRUE;
         if (part == R_PRIMARY) {
@@ -317,6 +320,7 @@ static void mkIconFont(Font* f, double dip) {
 static void allFonts(void) {
     makeFonts();
     mkFont(&g_fTitle, 16, FW_SEMIBOLD);
+    mkFont(&g_fDlgTitle, 20, FW_SEMIBOLD);
     mkIconFont(&g_fIcon, 26);
     mkIconFont(&g_fGlyph, 12);
     mkIconFont(&g_fTool, 16);
@@ -763,7 +767,7 @@ static void renderMain(void) {
         drawText(&g_fTitle, head, nm, off ? mutedRGB() : textRGB(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         RECT pr = { nx, c.top + dp(36), right, c.top + dp(57) };
         drawAddr(&g_fBody, pubs, val4, pr, off ? mutedRGB() : textRGB());
-        RECT pr6 = { nx, c.top + dp(58), c.right - dp(16), c.top + dp(79) };
+        RECT pr6 = { nx, c.top + dp(58), g_rc[rowId(i, R_IPSET)].left - dp(8), c.top + dp(79) };
         drawAddr(&g_fBody, pubs6, val6, pr6, (off || !val6[0]) ? mutedRGB() : textRGB());
         wchar_t badge[64] = L"";
         if (a->use4 && a->use6) wcscpy(badge, L"In use for IPv4 and IPv6");
@@ -846,6 +850,7 @@ static void renderMain(void) {
         }
 
         drawButtonEx(rowId(i, R_PRIMARY), L"Make primary", FALSE, FALSE, TRUE);
+        drawButton(rowId(i, R_IPSET), L"IP settings", FALSE, FALSE);
         drawToggle(rowId(i, R_ONOFF), a->pOn, a->pOn != a->on);
     }
 
@@ -975,8 +980,11 @@ static void onDone(DWORD code) {
     redraw();
 }
 
+#include "ipdlg.c"                                  // the IP settings window
+
 static void clicked(int id) {
     BOOL shift = GetKeyState(VK_SHIFT) < 0;
+    if (id >= W_ROW0 && (id - W_ROW0) % R_N == R_IPSET) { ipOpen((id - W_ROW0) / R_N); return; }
     g_statusKeep = FALSE;                                     // any press: the status line follows what's done now
     if (id == W_APPLY) { onApply(); return; }
     if (id == W_BLUR) { g_blurIps = !g_blurIps; writePref(L"BlurIPs", g_blurIps); redraw(); return; }
@@ -1288,6 +1296,27 @@ static void snapAll(const wchar_t* dir, const wchar_t* suffix) {
     }
 }
 
+static void snapDlg(const wchar_t* dir, const wchar_t* suffix) {
+    BOOL dark = g_dark;
+    for (int theme = 0; theme < 2; theme++) {
+        g_dark = theme == 0;
+        for (int k = 0; k < 15; k++) { dRender(); Sleep(16); }   // hover and focus fades finished
+        int w = D.sf.w, hh = D.sf.h;
+        BYTE* out = (BYTE*)malloc((size_t)w * hh * 4);
+        COLORREF base = baseRGB();
+        int bc[3] = { GetBValue(base), GetGValue(base), GetRValue(base) };
+        for (int i = 0; i < w * hh; i++) {
+            const BYTE* s = (const BYTE*)D.sf.bits + i * 4;
+            for (int k = 0; k < 3; k++) out[i * 4 + k] = (BYTE)min(255, s[k] + bc[k] * (255 - s[3]) / 255);
+        }
+        wchar_t path[MAX_PATH];
+        swprintf(path, MAX_PATH, L"%s\\%s%s.png", dir, g_dark ? L"dark" : L"light", suffix);
+        writePng(path, out, w, hh);
+        free(out);
+    }
+    g_dark = dark;
+}
+
 // ---------- start ----------
 static const wchar_t* argVal(int argc, wchar_t** argv, const wchar_t* name) {
     size_t n = wcslen(name);
@@ -1309,6 +1338,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     WSAStartup(MAKEWORD(2, 2), &wsa);
     const wchar_t* v;
     if ((v = argVal(argc, argv, L"--apply"))) return applyMain(v, argVal(argc, argv, L"--prefer4"));
+    if ((v = argVal(argc, argv, L"--ipset")))
+        return ipsetMain(v, argVal(argc, argv, L"--v4"), argVal(argc, argv, L"--v6"), argVal(argc, argv, L"--dns"),
+                         argVal(argc, argv, L"--enc"), argVal(argc, argv, L"--tmpl"));
     if (argFlag(argc, argv, L"--list")) {
         if (AttachConsole(ATTACH_PARENT_PROCESS)) { freopen("CONOUT$", "w", stdout); }
         scanAdapters();
@@ -1396,6 +1428,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
             snapAll(v, L"-blur");
             g_blurIps = FALSE;
             g_hot = W_NONE;
+        }
+        // the IP settings window of the first adapter: as it opens, all Manual and Custom, then a provider encrypted
+        if (nCards()) {
+            ipOpen(0);
+            if (D.hwnd) {
+                snapDlg(v, L"-ip");
+                D.man4 = D.man6 = TRUE; D.dns = D_DNSCUSTOM; D.focus = F_DNS1; D.caretOn = TRUE;
+                dLayout(); dFit();
+                snapDlg(v, L"-ip-manual");
+                D.man4 = D.man6 = FALSE; D.dns = 1; D.enc = 1; D.focus = -1;
+                dLayout(); dFit();
+                snapDlg(v, L"-ip-provider");
+                dClose(FALSE);
+            }
         }
         DestroyWindow(h);
         return 0;
