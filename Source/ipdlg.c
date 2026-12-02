@@ -25,7 +25,7 @@ static const wchar_t* const g_fHint[NF] = { L"192.168.1.50", L"255.255.255.0", L
                                             L"fe80::1 (optional)", L"1.1.1.1", L"(optional)", L"(optional)", L"(optional)",
                                             L"https://…/dns-query (optional)" };
 
-typedef struct { wchar_t buf[200]; int len, caret; BOOL all; } Field;
+typedef struct { wchar_t buf[200]; int len, caret, anchor; } Field;   // selected: between anchor and caret
 typedef struct { const wchar_t* label; int y; } DRow;
 
 static struct {
@@ -38,6 +38,7 @@ static struct {
     int dns, enc, wasDns;                    // dns: 0 Automatic, 1..N_PROV a provider, D_DNSCUSTOM Custom
     Field f[NF];
     int focus;                               // a text box (F_x), or -1
+    int drag;                                // the text box a mouse selection is being dragged in, or -1
     RECT rc[D_COUNT];
     DRow rows[24]; int nrows;
     RECT info[4]; wchar_t infoText[4][300]; int ninfo;
@@ -64,21 +65,45 @@ static BOOL fieldChar(int fi, wchar_t c) {
     return iswxdigit(c) || c == L'.' || c == L':' || c == L'/';
 }
 static int fieldMax(int fi) { return fi == F_TMPL ? 199 : fi == F_LEN6 ? 4 : 45; }
+static void selOf(const Field* f, int* a, int* b) { *a = min(f->caret, f->anchor); *b = max(f->caret, f->anchor); }
+static void fieldSelAll(int fi) { D.f[fi].anchor = 0; D.f[fi].caret = D.f[fi].len; }
+// Removes the selected text; FALSE if nothing was selected.
+static BOOL fieldDelSel(Field* f) {
+    int a, b;
+    selOf(f, &a, &b);
+    if (a == b) return FALSE;
+    memmove(f->buf + a, f->buf + b, (f->len - b + 1) * sizeof(wchar_t));
+    f->len -= b - a;
+    f->caret = f->anchor = a;
+    return TRUE;
+}
+// The parts of an address: a run of letters and digits between dots, colons and slashes.
+static BOOL isSep(wchar_t c) { return !iswalnum(c); }
+static int segLeft(const Field* f, int p) {
+    while (p > 0 && isSep(f->buf[p - 1])) p--;
+    while (p > 0 && !isSep(f->buf[p - 1])) p--;
+    return p;
+}
+static int segRight(const Field* f, int p) {
+    while (p < f->len && !isSep(f->buf[p])) p++;
+    while (p < f->len && isSep(f->buf[p])) p++;
+    return p;
+}
 static void fieldSet(int fi, const wchar_t* s) {
     Field* f = &D.f[fi];
     lstrcpynW(f->buf, s ? s : L"", fieldMax(fi) + 1);
-    f->len = f->caret = (int)wcslen(f->buf);
-    f->all = FALSE;
+    f->len = f->caret = f->anchor = (int)wcslen(f->buf);
 }
 static void fieldInsert(int fi, const wchar_t* s) {
     Field* f = &D.f[fi];
-    if (f->all) { f->buf[0] = 0; f->len = f->caret = 0; f->all = FALSE; }
+    fieldDelSel(f);                                              // typing replaces the selection
     for (; *s; s++) {
         if (!fieldChar(fi, *s) || f->len >= fieldMax(fi)) continue;
         memmove(f->buf + f->caret + 1, f->buf + f->caret, (f->len - f->caret + 1) * sizeof(wchar_t));
         f->buf[f->caret++] = *s;
         f->len++;
     }
+    f->anchor = f->caret;
 }
 static void fieldPaste(int fi) {
     if (!OpenClipboard(D.hwnd)) return;
@@ -93,12 +118,18 @@ static void fieldPaste(int fi) {
     }
     CloseClipboard();
 }
+// Copies the selection (all of it when nothing is selected).
 static void fieldCopy(int fi) {
     const Field* f = &D.f[fi];
-    if (!f->len || !OpenClipboard(D.hwnd)) return;
-    HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, (f->len + 1) * sizeof(wchar_t));
+    int a, b;
+    selOf(f, &a, &b);
+    if (a == b) { a = 0; b = f->len; }
+    if (a == b || !OpenClipboard(D.hwnd)) return;
+    HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, (b - a + 1) * sizeof(wchar_t));
     if (m) {
-        memcpy(GlobalLock(m), f->buf, (f->len + 1) * sizeof(wchar_t));
+        wchar_t* d = (wchar_t*)GlobalLock(m);
+        memcpy(d, f->buf + a, (b - a) * sizeof(wchar_t));
+        d[b - a] = 0;
         GlobalUnlock(m);
         EmptyClipboard();
         if (!SetClipboardData(CF_UNICODETEXT, m)) GlobalFree(m);
@@ -313,14 +344,32 @@ static void dFieldDraw(int fi) {
         if (foc && D.caretOn) fillRect(t.left, b.top + dp(8), t.left + max(1, dp(1)), b.bottom - dp(8), colOf(textRGB(), 1));
         return;
     }
-    int start = foc ? fieldStart(fi) : 0;
-    if (foc && f->all) {                                         // all of it selected: an accent band behind the text
-        int w = min(textWidth(&g_fBody, f->buf + start), (int)(t.right - t.left));
-        fillRect(t.left, b.top + dp(7), t.left + w + dp(1), b.bottom - dp(7), colOf(accentRGB(), 1.0));
+    int start = foc ? fieldStart(fi) : 0, sa, sb;
+    selOf(f, &sa, &sb);
+    sa = max(sa, start); sb = max(sb, start);
+    COLORREF tc = D.busy ? disabledRGB() : textRGB();
+    if (!foc || sa == sb) {
+        drawText(&g_fBody, f->buf + start, t, tc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | (foc ? 0 : DT_END_ELLIPSIS));
+    } else {
+        // the selection: an accent band with its text in the on-accent colour, the rest drawn either side of it
+        wchar_t s[200];
+        int xs[3];
+        int cut[4] = { start, sa, sb, f->len };
+        int x = t.left;
+        for (int k = 0; k < 3; k++) {
+            xs[k] = x;
+            lstrcpynW(s, f->buf + cut[k], cut[k + 1] - cut[k] + 1);
+            x += textWidth(&g_fBody, s);
+        }
+        fillRect(xs[1], b.top + dp(7), min(xs[2], (int)t.right), b.bottom - dp(7), colOf(accentRGB(), 1.0));
+        for (int k = 0; k < 3; k++) {
+            if (cut[k + 1] <= cut[k] || xs[k] >= t.right) continue;
+            lstrcpynW(s, f->buf + cut[k], cut[k + 1] - cut[k] + 1);
+            RECT r = { xs[k], t.top, t.right, t.bottom };
+            drawText(&g_fBody, s, r, k == 1 ? onAccentRGB() : tc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
     }
-    drawText(&g_fBody, f->buf + start, t, foc && f->all ? onAccentRGB() : D.busy ? disabledRGB() : textRGB(),
-             DT_LEFT | DT_VCENTER | DT_SINGLELINE | (foc ? 0 : DT_END_ELLIPSIS));
-    if (foc && D.caretOn && !f->all) {
+    if (foc && D.caretOn) {
         wchar_t s[200];
         lstrcpynW(s, f->buf + start, f->caret - start + 1);
         int cx = t.left + textWidth(&g_fBody, s);
@@ -555,7 +604,7 @@ static void dClick(int id) {
     if (id == D_V4MAN) D.focus = F_IP4;
     if (id == D_V6MAN) D.focus = F_IP6;
     if (id == D_DNS0 + D_DNSCUSTOM) D.focus = F_DNS1;
-    if (D.focus >= 0) D.f[D.focus].all = TRUE;
+    if (D.focus >= 0) fieldSelAll(D.focus);
     dRelayout();
 }
 
@@ -577,7 +626,7 @@ static void dFocusNext(BOOL back) {
     for (int k = 0; k < nv; k++) if (vis[k] == D.focus) at = k;
     at = at < 0 ? (back ? nv - 1 : 0) : (at + (back ? nv - 1 : 1)) % nv;
     D.focus = vis[at];
-    D.f[D.focus].all = TRUE;
+    fieldSelAll(D.focus);
     dCaretReset();
 }
 
@@ -603,6 +652,11 @@ static LRESULT CALLBACK dProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(h, NULL, FALSE);
         return 0;
     case WM_MOUSEMOVE: {
+        if (D.drag >= 0) {                                       // dragging a selection
+            Field* f = &D.f[D.drag];
+            int p = fieldHit(D.drag, (short)LOWORD(lp));
+            if (p != f->caret) { f->caret = p; dCaretReset(); InvalidateRect(h, NULL, FALSE); }
+        }
         int id = dHit((short)LOWORD(lp), (short)HIWORD(lp));
         if (id != D.hot) { D.hot = id; InvalidateRect(h, NULL, FALSE); }
         TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, h, 0 };
@@ -619,22 +673,44 @@ static LRESULT CALLBACK dProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         int x = (short)LOWORD(lp), id = dHit(x, (short)HIWORD(lp));
         D.press = id;
         if (dIsField(id)) {
+            // as a Windows text box: a click puts the caret there, Shift+click selects up to it, dragging selects
             int fi = id - D_F0;
-            if (D.focus != fi) { D.focus = fi; D.f[fi].all = TRUE; }
-            else { D.f[fi].all = FALSE; D.f[fi].caret = fieldHit(fi, x); }
+            Field* f = &D.f[fi];
+            BOOL keep = D.focus == fi && GetKeyState(VK_SHIFT) < 0;
+            D.focus = fi;
+            f->caret = fieldHit(fi, x);
+            if (!keep) f->anchor = f->caret;
+            D.drag = fi;
+            SetCapture(h);
             dCaretReset();
         } else if (id) SetCapture(h);
         InvalidateRect(h, NULL, FALSE);
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
-        int id = dHit((short)LOWORD(lp), (short)HIWORD(lp));
-        if (dIsField(id)) { D.focus = id - D_F0; D.f[D.focus].all = TRUE; InvalidateRect(h, NULL, FALSE); }
+        // a double-click selects one part of the address: the octet or group under the pointer
+        int x = (short)LOWORD(lp), id = dHit(x, (short)HIWORD(lp));
+        if (dIsField(id)) {
+            int fi = id - D_F0;
+            Field* f = &D.f[fi];
+            D.focus = fi;
+            int p = fieldHit(fi, x), a = p, b = p;
+            if (p < f->len && isSep(f->buf[p]) && (p == 0 || isSep(f->buf[p - 1]))) b = p + 1;   // on a separator alone
+            else {
+                while (a > 0 && !isSep(f->buf[a - 1])) a--;
+                while (b < f->len && !isSep(f->buf[b])) b++;
+            }
+            f->anchor = a; f->caret = b;
+            D.drag = -1;
+            dCaretReset();
+            InvalidateRect(h, NULL, FALSE);
+        }
         return 0;
     }
     case WM_LBUTTONUP: {
         int id = dHit((short)LOWORD(lp), (short)HIWORD(lp)), was = D.press;
         D.press = D_NONE;
+        D.drag = -1;
         if (GetCapture() == h) ReleaseCapture();
         InvalidateRect(h, NULL, FALSE);
         if (was && id == was && !dIsField(id)) dClick(id);
@@ -646,19 +722,32 @@ static LRESULT CALLBACK dProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == VK_TAB) { dFocusNext(GetKeyState(VK_SHIFT) < 0); InvalidateRect(h, NULL, FALSE); return 0; }
         if (D.focus < 0 || D.busy) return 0;
         Field* f = &D.f[D.focus];
-        BOOL hadAll = f->all;
+        // Shift extends the selection; Ctrl moves by a part of the address (an octet or group)
+        BOOL shift = GetKeyState(VK_SHIFT) < 0, ctrl = GetKeyState(VK_CONTROL) < 0;
+        int a, b;
+        selOf(f, &a, &b);
         switch (wp) {
-        case VK_LEFT: f->caret = hadAll ? 0 : max(0, f->caret - 1); break;
-        case VK_RIGHT: f->caret = hadAll ? f->len : min(f->len, f->caret + 1); break;
+        case VK_LEFT:
+            if (a != b && !shift && !ctrl) f->caret = a;
+            else f->caret = ctrl ? segLeft(f, f->caret) : max(0, f->caret - 1);
+            break;
+        case VK_RIGHT:
+            if (a != b && !shift && !ctrl) f->caret = b;
+            else f->caret = ctrl ? segRight(f, f->caret) : min(f->len, f->caret + 1);
+            break;
         case VK_HOME: f->caret = 0; break;
         case VK_END: f->caret = f->len; break;
         case VK_DELETE:
-            if (hadAll) { f->buf[0] = 0; f->len = f->caret = 0; }
-            else if (f->caret < f->len) { memmove(f->buf + f->caret, f->buf + f->caret + 1, (f->len - f->caret) * sizeof(wchar_t)); f->len--; }
+            if (!fieldDelSel(f) && f->caret < f->len) {
+                int e = ctrl ? segRight(f, f->caret) : f->caret + 1;
+                memmove(f->buf + f->caret, f->buf + e, (f->len - e + 1) * sizeof(wchar_t));
+                f->len -= e - f->caret;
+            }
+            shift = FALSE;
             break;
         default: return 0;
         }
-        f->all = FALSE;
+        if (!shift) f->anchor = f->caret;
         dCaretReset();
         InvalidateRect(h, NULL, FALSE);
         return 0;
@@ -667,15 +756,21 @@ static LRESULT CALLBACK dProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (D.focus < 0 || D.busy) return 0;
         Field* f = &D.f[D.focus];
         wchar_t c = (wchar_t)wp;
-        if (c == 1) f->all = TRUE;                               // Ctrl+A
+        if (c == 1) fieldSelAll(D.focus);                        // Ctrl+A
         else if (c == 3) fieldCopy(D.focus);                     // Ctrl+C
-        else if (c == 0x16) fieldPaste(D.focus);                 // Ctrl+V
-        else if (c == 0x18) { fieldCopy(D.focus); f->buf[0] = 0; f->len = f->caret = 0; f->all = FALSE; }   // Ctrl+X
-        else if (c == 8) {
-            if (f->all) { f->buf[0] = 0; f->len = f->caret = 0; f->all = FALSE; }
-            else if (f->caret > 0) {
-                memmove(f->buf + f->caret - 1, f->buf + f->caret, (f->len - f->caret + 1) * sizeof(wchar_t));
-                f->caret--; f->len--;
+        else if (c == 0x16) fieldPaste(D.focus);                 // Ctrl+V: replaces the selection
+        else if (c == 0x18) {                                    // Ctrl+X: the selection, or all of it
+            int a, b;
+            selOf(f, &a, &b);
+            if (a == b) fieldSelAll(D.focus);
+            fieldCopy(D.focus);
+            fieldDelSel(f);
+        } else if (c == 8 || c == 0x7F) {                        // Backspace, Ctrl+Backspace
+            if (!fieldDelSel(f) && f->caret > 0) {
+                int s = c == 0x7F ? segLeft(f, f->caret) : f->caret - 1;
+                memmove(f->buf + s, f->buf + f->caret, (f->len - f->caret + 1) * sizeof(wchar_t));
+                f->len -= f->caret - s;
+                f->caret = f->anchor = s;
             }
         } else if (c >= L' ') { wchar_t s[2] = { c, 0 }; fieldInsert(D.focus, s); }
         if (D.msgErr) D.msg[0] = 0;
@@ -683,6 +778,9 @@ static LRESULT CALLBACK dProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(h, NULL, FALSE);
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        D.drag = -1;
+        return 0;
     case WM_APP_IPDONE:
         dDone((DWORD)wp);
         return 0;
@@ -707,7 +805,7 @@ static void ipOpen(int i) {
     D.win11 = dohSupported();
     D.man4 = c.has4 && !c.dhcp4;
     D.man6 = c.manual6;
-    D.focus = -1;
+    D.focus = D.drag = -1;
     D.hot = D.press = D_NONE;
     D.msg[0] = 0;
     D.busy = FALSE;
