@@ -1,14 +1,20 @@
-// Updates: the button in the top card asks GitHub for the newest release of this app. If it's newer, the button
-// lights up; a second press downloads it, checks it against the SHA-256 GitHub publishes for the file, puts it in
-// place of this exe (this one is renamed to .old, which a running exe allows) and starts it. Where the folder
-// can't be written to, the release page opens instead. Nothing is checked unless the button is pressed.
-// Builds made with NO_UPDATES leave all of this out.
+// Updates: the app asks GitHub for the newest release of this app by itself, 10 seconds after it starts and every
+// 6 hours (a failed check, e.g. with the network not up yet, is retried after 2 minutes, then less often), and the
+// button in the top card asks at once. If it's newer, the button lights up; pressing it downloads it, checks it
+// against the SHA-256 GitHub publishes for the file, puts it in place of this exe (this one is renamed to .old,
+// which a running exe allows) and starts it. Where the folder can't be written to, the release page opens
+// instead. Nothing is installed without a press. Builds made with NO_UPDATES leave all of this out.
 
 #ifndef NO_UPDATES
 #include "version.h"
 #define UPD_REPO   L"misal1337/adapter-priority"
 #define UPD_ASSET  "Adapter.Priority.exe"
 #define WM_APP_UPD (WM_APP + 3)
+#define TIMER_UPD       7                     // every 6 hours
+#define TIMER_UPD_SOON  8                     // once: 10 s after start, or a retry after a failed check
+#define UPD_EVERY_MS    (6 * 60 * 60 * 1000)
+#define UPD_RETRY_MS    (2 * 60 * 1000)
+#define UPD_RETRY_MAX   (30 * 60 * 1000)
 #define UPD_WIDEN2(x) L##x
 #define UPD_WIDEN(x) UPD_WIDEN2(x)
 #define UPD_VER UPD_WIDEN(VER_STR)              // L"1.0"
@@ -19,6 +25,8 @@ static wchar_t g_updTag[32];                 // "v1.1"
 static wchar_t g_updUrl[400];                // the exe's download address
 static char    g_updSha[65];                 // its SHA-256 in hex, "" if GitHub gave none
 static wchar_t g_updMsg[300];                // what to say in the status line when the work is done
+static volatile LONG g_updQuiet;             // the check running now was started by the app, not the button
+static UINT    g_updRetry = UPD_RETRY_MS;    // the wait before the next try after a failed automatic check
 
 static void exePath(wchar_t* out) { GetModuleFileNameW(NULL, out, MAX_PATH); }
 
@@ -78,7 +86,7 @@ static DWORD WINAPI updCheckThread(LPVOID p) {
                 MultiByteToWideChar(CP_UTF8, 0, url, -1, g_updUrl, 400);
                 g_updSha[0] = 0;
                 if (!strncmp(dig, "sha256:", 7) && strlen(dig + 7) == 64) strcpy(g_updSha, dig + 7);
-                swprintf(g_updMsg, 300, L"Adapter Priority %s is available (this is v" UPD_VER L"). Press the update button again "
+                swprintf(g_updMsg, 300, L"Adapter Priority %s is available (this is v" UPD_VER L"). Press the update button "
                          L"to download and install it; the app restarts by itself.", g_updTag);
                 st = UPD_AVAILABLE;
             }
@@ -169,6 +177,13 @@ static DWORD WINAPI updDownloadThread(LPVOID p) {
 // The update button was pressed: check, or (once a newer version is known) download and install it.
 static void updClicked(void) {
     LONG st = g_upd;
+    if (st == UPD_CHECKING && g_updQuiet) {          // the automatic check is running: show its answer
+        InterlockedExchange(&g_updQuiet, FALSE);
+        wcscpy(g_status, L"Checking for updates…");
+        g_statusErr = FALSE;
+        g_statusKeep = TRUE;
+        return;
+    }
     if (st == UPD_CHECKING || st == UPD_DOWNLOADING) return;
     HANDLE t;
     if (st == UPD_AVAILABLE) {
@@ -183,6 +198,40 @@ static void updClicked(void) {
     g_statusErr = FALSE;
     g_statusKeep = TRUE;
     if (t) CloseHandle(t); else InterlockedExchange(&g_upd, UPD_FAILED);
+}
+
+// The app's own check (timers): quiet unless a newer version is found. Skipped while one is known or running.
+static void updAuto(void) {
+    LONG st = g_upd;
+    if (st == UPD_CHECKING || st == UPD_DOWNLOADING || st == UPD_AVAILABLE) return;
+    InterlockedExchange(&g_updQuiet, TRUE);
+    InterlockedExchange(&g_upd, UPD_CHECKING);
+    HANDLE t = CreateThread(NULL, 0, updCheckThread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    else { InterlockedExchange(&g_upd, st); InterlockedExchange(&g_updQuiet, FALSE); }
+}
+
+// The timers, set when the window is made.
+static void updStartTimers(HWND h) {
+    SetTimer(h, TIMER_UPD_SOON, 10 * 1000, NULL);
+    SetTimer(h, TIMER_UPD, UPD_EVERY_MS, NULL);
+}
+
+// A check or download finished (WM_APP_UPD). An automatic check that found nothing new says nothing; a failed one
+// is tried again later.
+static void updDone(HWND h) {
+    if (InterlockedExchange(&g_updQuiet, FALSE) && g_upd != UPD_AVAILABLE) {
+        if (g_upd == UPD_FAILED) {
+            InterlockedExchange(&g_upd, UPD_IDLE);
+            SetTimer(h, TIMER_UPD_SOON, g_updRetry, NULL);
+            g_updRetry = min(g_updRetry * 2, UPD_RETRY_MAX);
+        } else g_updRetry = UPD_RETRY_MS;
+        return;
+    }
+    g_updRetry = UPD_RETRY_MS;
+    wcscpy(g_status, g_updMsg);
+    g_statusErr = g_upd == UPD_FAILED;
+    g_statusKeep = TRUE;
 }
 
 // At start: the exe this one replaced is gone once it has exited; after an update, say so.

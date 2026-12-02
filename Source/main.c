@@ -639,7 +639,7 @@ static void renderMain(void) {
     // updates: the sync arrows; once a newer version is known, a download arrow with an accent dot
     {
         BOOL avail = g_upd == UPD_AVAILABLE;
-        drawToolButton(W_UPDATE, avail ? L"\xE896" : L"\xE895", avail || g_upd == UPD_CHECKING || g_upd == UPD_DOWNLOADING);
+        drawToolButton(W_UPDATE, avail ? L"\xE896" : L"\xE895", avail || (g_upd == UPD_CHECKING && !g_updQuiet) || g_upd == UPD_DOWNLOADING);
         if (avail) {
             RECT b = g_rc[W_UPDATE];
             int d = dp(7);
@@ -1100,6 +1100,9 @@ static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         applyDwmTheme(h);
         SetTimer(h, TIMER_SCAN, 5000, NULL);
         g_notify = h;
+#ifndef NO_UPDATES
+        updStartTimers(h);
+#endif
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -1149,6 +1152,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // every 5 s (this also reads Wi-Fi's current speed); skipped while minimized, where nobody sees it
         if (wp == TIMER_SCAN) { if (IsIconic(h)) g_scanPaused = TRUE; else if (!g_busy) rescan(); }
         else if (wp == TIMER_ANIM) redraw();
+#ifndef NO_UPDATES
+        else if (wp == TIMER_UPD_SOON) { KillTimer(h, TIMER_UPD_SOON); updAuto(); }
+        else if (wp == TIMER_UPD) updAuto();
+#endif
         else if (wp == TIMER_COPIED) {                   // the "Copied" notice goes back to the usual line
             KillTimer(h, TIMER_COPIED);
             if (!g_busy) defaultStatus();
@@ -1200,9 +1207,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 #ifndef NO_UPDATES
     case WM_APP_UPD:                                     // the update check or download is done
-        wcscpy(g_status, g_updMsg);
-        g_statusErr = g_upd == UPD_FAILED;
-        g_statusKeep = TRUE;
+        updDone(h);
         redraw();
         return 0;
 #endif
