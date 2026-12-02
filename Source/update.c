@@ -1,5 +1,5 @@
-// Updates: the app asks GitHub for the newest release of this app by itself, 10 seconds after it starts and every
-// 6 hours (a failed check, e.g. with the network not up yet, is retried after 2 minutes, then less often), and the
+// Updates: the app asks GitHub for the newest release of this app by itself, 10 seconds after it starts and once a
+// day (a failed check, e.g. with the network not up yet, is retried after 2 minutes, then less often), and the
 // button in the top card asks at once. If it's newer, the button lights up; pressing it downloads it, checks it
 // against the SHA-256 GitHub publishes for the file, puts it in place of this exe (this one is renamed to .old,
 // which a running exe allows) and starts it. Where the folder can't be written to, the release page opens
@@ -10,9 +10,9 @@
 #define UPD_REPO   L"misal1337/adapter-priority"
 #define UPD_ASSET  "Adapter.Priority.exe"
 #define WM_APP_UPD (WM_APP + 3)
-#define TIMER_UPD       7                     // every 6 hours
+#define TIMER_UPD       7                     // once a day
 #define TIMER_UPD_SOON  8                     // once: 10 s after start, or a retry after a failed check
-#define UPD_EVERY_MS    (6 * 60 * 60 * 1000)
+#define UPD_EVERY_MS    (24 * 60 * 60 * 1000)
 #define UPD_RETRY_MS    (2 * 60 * 1000)
 #define UPD_RETRY_MAX   (30 * 60 * 1000)
 #define UPD_WIDEN2(x) L##x
